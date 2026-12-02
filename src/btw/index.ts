@@ -5,6 +5,8 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionId as createSessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-subagent'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import type {} from '@deepseek-ai/dsh-tools'
 
 export const name = 'btw'
 export const inject = ['commands', 'subagents']
@@ -144,12 +146,30 @@ function hideInternalCommand(ctx: Context, name: string): () => void {
 export function apply(ctx: Context) {
   const streams = new WeakMap<Agent, ActiveStream>()
   const btwChildren = new Set<SessionId>()
+  const btwPending = new Set<SessionId>()
   const patchedAgents = new WeakSet<Agent>()
   const threads = new Map<string, SessionId>()
   const waiters = new Map<SessionId, Waiter>()
   const locks = new Map<string, Promise<void>>()
 
   const threadKey = (agent: Agent, threadId: string) => `${agent.session.header.id}:${threadId}`
+
+  function configureBtwChild(agent: Agent): void {
+    agent.ctx.tools.restrict({ allow: [] })
+    try {
+      agent.ctx.systemPrompt.section({
+        name: 'btw:persona',
+        order: agent.ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
+        text: PERSONA,
+      })
+    } catch (error) {
+      ctx.logger.warn(error)
+    }
+  }
+
+  ctx.on('agent/created', ({ agent }) => {
+    if (btwPending.has(agent.id) || btwChildren.has(agent.id)) configureBtwChild(agent)
+  })
 
   function isBtwSettlement(message: unknown): boolean {
     if (typeof message !== 'object' || message === null) return false
@@ -283,23 +303,25 @@ export function apply(ctx: Context) {
     suppressBtwSettlements(agent)
     const childId = createSessionId(globalThis.crypto.randomUUID())
     btwChildren.add(childId)
+    btwPending.add(childId)
     const waiter = waitForTurn(agent, childId, signal)
     try {
-      await ctx.subagents.startContinuable({
+      await ctx.subagents.startActivation({
         provider: 'fork',
         label: `btw:${threadId}`,
         childId,
         request: {
           parent: agent,
           prompt: [{ type: 'text', text: buildPrompt(agent, question, streamingTextOf(agent)) }],
-          toolFilter: { allow: [] },
-          persona: PERSONA,
         },
         signal,
+        delivery: 'caller',
       })
     } catch (error) {
       waiter.cancel()
       return { kind: 'error', text: `btw 失败：${describeError(error)}` }
+    } finally {
+      btwPending.delete(childId)
     }
     threads.set(threadKey(agent, threadId), childId)
     return settle(waiter.promise)
@@ -308,20 +330,23 @@ export function apply(ctx: Context) {
   async function continueThread(agent: Agent, childId: SessionId, question: string, signal: AbortSignal): Promise<CommandResult> {
     suppressBtwSettlements(agent)
     btwChildren.add(childId)
+    btwPending.add(childId)
     const waiter = waitForTurn(agent, childId, signal)
     try {
       await ctx.subagents.sendMessage(agent, childId, [{ type: 'text', text: question }], { signal })
     } catch (error) {
       waiter.cancel()
       return { kind: 'error', text: `btw 失败：${describeError(error)}` }
+    } finally {
+      btwPending.delete(childId)
     }
     return settle(waiter.promise)
   }
 
   async function runTurn(agent: Agent, threadId: string, question: string, callerSignal: AbortSignal): Promise<CommandResult> {
     const provider = ctx.subagents.getProvider('fork')
-    if (!provider?.inheritsParentContext || !provider.capabilities.toolFilter || !provider.capabilities.persona) {
-      return { kind: 'error', text: '当前 fork provider 不支持无工具 btw。' }
+    if (provider === undefined || !provider.inheritsParentContext) {
+      return { kind: 'error', text: 'btw requires an inherited-context fork provider.' }
     }
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(new Error('btw 超时。')), TIMEOUT_MS)
@@ -346,7 +371,7 @@ export function apply(ctx: Context) {
     threads.delete(key)
     if (childId !== undefined) {
       try {
-        await ctx.subagents.drainContinuableChildren(agent, [childId])
+        await ctx.subagents.drainChildren(agent, [childId])
       } catch (error) {
         ctx.logger.warn(error)
       }

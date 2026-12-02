@@ -36,7 +36,29 @@ window.__ModuleLoader__.load({
     }
 
     const HIDE_DELAY_MS = 160
+    const ARM_DELAY_MS = 400
+    const TAP_HOLD_MS = 700
+    const TAP_MOVE_TOLERANCE_PX = 10
+    const INTERACTIVE_SELECTOR = 'a[href],button,input,textarea,select,summary,[role="button"],[contenteditable="true"]'
     const PENCIL_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19l3.5-.8L19 7.7 16.3 5 5.8 15.5 5 19z"/><path d="M13.8 7.5l2.7 2.7"/></svg>'
+
+    function isInteractive(target) {
+      return target.closest(INTERACTIVE_SELECTOR) !== null
+    }
+
+    function revealRow(row) {
+      if (!(row instanceof HTMLElement)) return
+      if (!row.hasAttribute('tabindex')) row.tabIndex = -1
+      row.focus({ preventScroll: true })
+    }
+
+    /** A hidden action bar must reveal itself on the first tap, not run its action. */
+    function actionBarHidden(element) {
+      const bar = element.closest('[data-clock]')
+      if (!(bar instanceof HTMLElement)) return false
+      const style = getComputedStyle(bar)
+      return style.display === 'none' || style.visibility === 'hidden' || Number.parseFloat(style.opacity) === 0
+    }
 
     const store = {
       toast: '',
@@ -255,6 +277,10 @@ window.__ModuleLoader__.load({
         button.addEventListener('click', (event) => {
           event.preventDefault()
           event.stopPropagation()
+          if (actionBarHidden(button)) {
+            revealRow(row)
+            return
+          }
           const current = store.rows.get(key)
           const seq = requireSeq(current)
           if (seq !== undefined) editMessage(current, seq)
@@ -285,9 +311,24 @@ window.__ModuleLoader__.load({
 
       let current = null
       let hideTimer = 0
+      let armTimer = 0
+      // The tap that opens the popover must not also activate its buttons.
+      let armed = true
+      let gesture = null
+      let focusingFromPointer = false
+      let lastPointerAt = 0
+
+      const arm = () => {
+        clearTimeout(armTimer)
+        armTimer = 0
+        armed = true
+      }
 
       const hide = () => {
         clearTimeout(hideTimer)
+        clearTimeout(armTimer)
+        armTimer = 0
+        armed = true
         current = null
         pop.hidden = true
       }
@@ -298,7 +339,11 @@ window.__ModuleLoader__.load({
         hideTimer = setTimeout(hide, HIDE_DELAY_MS)
       }
 
-      const show = (found) => {
+      const show = (found, armNow = true) => {
+        clearTimeout(armTimer)
+        armTimer = 0
+        armed = armNow
+        if (!armNow) armTimer = setTimeout(arm, ARM_DELAY_MS)
         current = found
         pop.hidden = false
         const rect = found.element.getBoundingClientRect()
@@ -310,18 +355,29 @@ window.__ModuleLoader__.load({
         pop.style.top = `${top}px`
       }
 
-      forkButton.addEventListener('click', () => {
+      const activate = (event) => {
+        if (armed) return true
+        event.preventDefault()
+        event.stopPropagation()
+        return false
+      }
+
+      forkButton.addEventListener('click', (event) => {
+        if (!activate(event)) return
         const seq = current?.pick?.()
         if (typeof seq !== 'number') return
         hide()
         void forkSeq(seq)
       })
-      insertButton.addEventListener('click', () => {
+      insertButton.addEventListener('click', (event) => {
+        if (!activate(event)) return
         const seq = current?.pick?.()
         if (typeof seq !== 'number') return
         hide()
         insertAt(seq)
       })
+      pop.addEventListener('pointerdown', arm, true)
+      pop.addEventListener('keydown', arm, true)
 
       const canHover = window.matchMedia?.('(hover: hover) and (pointer: fine)').matches ?? true
 
@@ -353,30 +409,72 @@ window.__ModuleLoader__.load({
         if (event.pointerType === 'mouse') return
         const target = event.target
         if (!(target instanceof Element)) return
+        lastPointerAt = performance.now()
         if (pop.contains(target)) return
         const found = resolveTarget(target)
         if (found === undefined) {
+          gesture = null
           hide()
           return
         }
-        if (found.element instanceof HTMLElement) {
-          if (!found.element.hasAttribute('tabindex')) found.element.tabIndex = -1
-          found.element.focus({ preventScroll: true })
+        if (isInteractive(target)) {
+          gesture = null
+          if (current !== null) hide()
+          return
         }
         clearTimeout(hideTimer)
-        show(found)
+        if (current !== null && current.element !== found.element) hide()
+        gesture = {
+          id: event.pointerId,
+          x: event.clientX,
+          y: event.clientY,
+          at: lastPointerAt,
+          target,
+        }
       }
 
+      const onUp = (event) => {
+        if (event.pointerType === 'mouse') return
+        const pending = gesture
+        gesture = null
+        if (pending === null || pending.id !== event.pointerId) return
+        if (pop.contains(event.target)) return
+        if (performance.now() - pending.at > TAP_HOLD_MS) return
+        if (Math.abs(event.clientX - pending.x) > TAP_MOVE_TOLERANCE_PX) return
+        if (Math.abs(event.clientY - pending.y) > TAP_MOVE_TOLERANCE_PX) return
+        if (isInteractive(pending.target)) return
+        const found = resolveTarget(pending.target)
+        if (found === undefined) return
+        if (found.element instanceof HTMLElement) {
+          if (!found.element.hasAttribute('tabindex')) found.element.tabIndex = -1
+          lastPointerAt = performance.now()
+          focusingFromPointer = true
+          try {
+            found.element.focus({ preventScroll: true })
+          } finally {
+            focusingFromPointer = false
+          }
+        }
+        clearTimeout(hideTimer)
+        show(found, false)
+      }
+
+      const onPointerCancel = () => { gesture = null }
+      const onViewportChange = () => { gesture = null; hide() }
+
       const onFocusIn = (event) => {
+        if (focusingFromPointer) return
         const target = event.target
         if (!(target instanceof Element)) return
         if (pop.contains(target)) {
           clearTimeout(hideTimer)
           return
         }
+        if (performance.now() - lastPointerAt < ARM_DELAY_MS) return
         const found = resolveTarget(target)
         if (found === undefined) return
         clearTimeout(hideTimer)
+        if (current !== null && current.element === found.element) return
         show(found)
       }
 
@@ -399,6 +497,8 @@ window.__ModuleLoader__.load({
       pop.addEventListener('mouseenter', () => { clearTimeout(hideTimer) })
       pop.addEventListener('mouseleave', scheduleHide)
       document.addEventListener('pointerdown', onDown)
+      document.addEventListener('pointerup', onUp)
+      document.addEventListener('pointercancel', onPointerCancel)
       if (canHover) {
         document.addEventListener('mouseover', onOver)
         document.addEventListener('mouseout', onOut)
@@ -406,8 +506,8 @@ window.__ModuleLoader__.load({
         document.addEventListener('focusin', onFocusIn)
         document.addEventListener('focusout', onFocusOut)
       }
-      window.addEventListener('scroll', hide, true)
-      window.addEventListener('resize', hide)
+      window.addEventListener('scroll', onViewportChange, true)
+      window.addEventListener('resize', onViewportChange)
 
       return () => {
         hide()
@@ -417,12 +517,14 @@ window.__ModuleLoader__.load({
         style.remove()
         for (const button of document.querySelectorAll('[data-fork-at-edit]')) button.remove()
         document.removeEventListener('pointerdown', onDown)
+        document.removeEventListener('pointerup', onUp)
+        document.removeEventListener('pointercancel', onPointerCancel)
         document.removeEventListener('mouseover', onOver)
         document.removeEventListener('mouseout', onOut)
         document.removeEventListener('focusin', onFocusIn)
         document.removeEventListener('focusout', onFocusOut)
-        window.removeEventListener('scroll', hide, true)
-        window.removeEventListener('resize', hide)
+        window.removeEventListener('scroll', onViewportChange, true)
+        window.removeEventListener('resize', onViewportChange)
       }
     }
 
@@ -491,7 +593,11 @@ window.__ModuleLoader__.load({
         className: 'dsh-fork-at-action',
         title: TEXT.insertTitle,
         'aria-label': TEXT.insert,
-        onClick: () => {
+        onClick: (event) => {
+          if (actionBarHidden(event.currentTarget)) {
+            revealRow(event.currentTarget.closest('[data-chat-node-key]'))
+            return
+          }
           const seq = store.messages.get(messageId)
           if (typeof seq !== 'number') {
             notify(TEXT.missing)

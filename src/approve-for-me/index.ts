@@ -2,7 +2,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-user-approval'
-import type {} from '@deepseek-ai/dsh-llm'
+import { BlockAssembler } from '@deepseek-ai/dsh-llm'
+import type { FinishReason, StreamChunk } from '@deepseek-ai/dsh-llm/types'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -194,50 +195,108 @@ type ParsedVerdict = {
   readonly rationale?: string
 }
 
-function parseVerdict(text: string): ParsedVerdict {
+type ReviewReading = {
+  readonly verdict: ParsedVerdict
+  readonly text: string
+}
+
+function normalized(value: unknown) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim().toLowerCase() : undefined
+}
+
+function textValue(value: unknown) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
+/** Extract the first balanced JSON object, ignoring fences and prose around it. */
+function firstJsonObject(text: string) {
   const start = text.indexOf('{')
-  const end = text.lastIndexOf('}')
-  if (start < 0 || end <= start) return { allow: false, valid: false }
+  if (start < 0) return undefined
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') {
+      inString = true
+      continue
+    }
+    if (char === '{') depth += 1
+    else if (char === '}') {
+      depth -= 1
+      if (depth === 0) return text.slice(start, index + 1)
+    }
+  }
+  return undefined
+}
+
+export function parseVerdict(text: string): ParsedVerdict {
+  const json = firstJsonObject(text)
+  if (json === undefined) return { allow: false, valid: false }
   let value: unknown
   try {
-    value = JSON.parse(text.slice(start, end + 1))
+    value = JSON.parse(json)
   } catch {
     return { allow: false, valid: false }
   }
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return { allow: false, valid: false }
   const record = value as Record<string, unknown>
-  const rationale = typeof record.rationale === 'string' ? record.rationale : undefined
-  const risk = typeof record.risk_level === 'string' ? record.risk_level : undefined
-  const authorization = typeof record.user_authorization === 'string' ? record.user_authorization : undefined
-  if (record.outcome === 'deny') return { allow: false, valid: true, risk, authorization, rationale }
-  if (record.outcome !== 'allow') return { allow: false, valid: false, risk, authorization, rationale }
+  const outcome = normalized(record.outcome) ?? normalized(record.decision)
+  const risk = normalized(record.risk_level) ?? normalized(record.risk)
+  const authorization = normalized(record.user_authorization) ?? normalized(record.authorization)
+  const rationale = textValue(record.rationale) ?? textValue(record.reason)
+  if (outcome === 'deny') return { allow: false, valid: true, risk, authorization, rationale }
+  if (outcome !== 'allow') return { allow: false, valid: false, risk, authorization, rationale }
   const allowed = risk === 'low' || risk === 'medium'
     || (risk === 'high' && authorization !== undefined && AUTHORIZED_FOR_HIGH.has(authorization))
   return { allow: allowed, valid: risk !== undefined && RISK_LEVELS.has(risk), risk, authorization, rationale }
 }
 
+function concise(text: string, limit = 240) {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length <= limit ? flat : `${flat.slice(0, limit)}…`
+}
+
 /**
- * Put the reviewer's refusal in front of the user when the request is handed
- * to them. The approval prompt reads its presentation copy from the live
- * request, and `displayReason` is documented as presentation-only, so
+ * Put the reviewer's decision or failure in front of the user when the request
+ * is handed to them. The approval prompt reads its presentation copy from the
+ * live request, and `displayReason` is documented as presentation-only, so
  * enriching it here does not change the audit event already appended.
  */
-function annotateDenial(request: {
+type AnnotatableRequest = {
   readonly reason?: string
-  displayReason?: { en: string; [locale: string]: string }
-}, rationale: string | undefined) {
+  displayReason?: { en?: string }
+}
+
+function annotate(request: AnnotatableRequest, en: string) {
   const original = request.displayReason
   const pick = (...values: (string | undefined)[]) => values.find((value) => value !== undefined && value !== '')
   const originalEn = pick(original?.en, request.reason)
-  const originalZh = pick(original?.['zh'], original?.en, request.reason)
-  const reason = rationale === undefined || rationale.length === 0 ? undefined : rationale
-  const en = reason === undefined ? 'AI review denied this call' : `AI review denied this call: ${reason}`
-  const zh = reason === undefined ? 'AI 审核拒绝了此调用' : `AI 审核拒绝了此调用：${reason}`
   request.displayReason = {
-    ...(original ?? {}),
-    en: originalEn === undefined ? en : `${en}；original request: ${originalEn}`,
-    zh: originalZh === undefined ? zh : `${zh}；原请求：${originalZh}`,
+    en: originalEn === undefined ? en : `${en}; original request: ${originalEn}`,
   }
+}
+
+function annotateDenial(request: AnnotatableRequest, rationale: string | undefined) {
+  const reason = textValue(rationale)
+  annotate(
+    request,
+    reason === undefined ? 'AI review denied this call without giving a reason' : `AI review denied this call: ${reason}`,
+  )
+}
+
+function annotateFailure(request: AnnotatableRequest, reason: string) {
+  const detail = concise(reason)
+  annotate(
+    request,
+    `AI review could not decide this call, so it needs your approval: ${detail}`,
+  )
 }
 
 export function apply(ctx: Context, config: Config) {
@@ -331,6 +390,27 @@ export function apply(ctx: Context, config: Config) {
     },
   })
 
+  const readReview = async (stream: AsyncIterable<StreamChunk>): Promise<ReviewReading> => {
+    const assembler = new BlockAssembler()
+    let finish: FinishReason | undefined
+    for await (const chunk of stream) {
+      assembler.push(chunk)
+      if (chunk.type === 'finish') finish = chunk.reason
+    }
+    if (finish === undefined) throw new Error('reviewer emitted no terminal finish')
+    if (finish.kind === 'error' || finish.kind === 'aborted') {
+      const { code, message } = finish.failure
+      throw new Error(`reviewer ${finish.kind} (${code}): ${message}`)
+    }
+    if (finish.kind !== 'stop') throw new Error(`reviewer ended with ${finish.kind}`)
+    const text = assembler.blocks()
+      .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+      .join('\n')
+      .trim()
+    if (text === '') throw new Error('reviewer returned no text')
+    return { verdict: parseVerdict(text), text }
+  }
+
   const review = async (request: {
     readonly toolName: string
     readonly callId?: string
@@ -339,7 +419,7 @@ export function apply(ctx: Context, config: Config) {
   }, agent: Agent, signal: AbortSignal) => {
     const session = ctx.sessions.get(agent.id)
     const target = route(session)
-    if (target === undefined) return undefined
+    if (target === undefined) throw new Error('no model route is available for review')
     const options = {
       provider: target.provider,
       model: target.model,
@@ -352,17 +432,7 @@ export function apply(ctx: Context, config: Config) {
       ...config.maxTokens === undefined ? {} : { maxTokens: config.maxTokens },
       signal,
     }
-    let text = ''
-    let finished = false
-    for await (const chunk of ctx.llm.stream(options)) {
-      if (chunk.type === 'text-delta') text += chunk.text
-      if (chunk.type === 'finish') {
-        finished = true
-        if (chunk.reason.kind !== 'stop') throw new Error(`approve-for-me: reviewer ended with ${chunk.reason.kind}`)
-      }
-    }
-    if (!finished) throw new Error('approve-for-me: reviewer emitted no terminal finish')
-    return parseVerdict(text)
+    return readReview(ctx.llm.stream(options))
   }
 
   ctx.effect(() => {
@@ -375,25 +445,60 @@ export function apply(ctx: Context, config: Config) {
       const timer = setTimeout(() => controller.abort(), config.timeoutMs)
       const signals = [controller.signal, lifecycle.signal]
       if (request.signal !== undefined) signals.push(request.signal)
-      try {
-        const verdict = await review(request, request.agent, AbortSignal.any(signals))
-        if (verdict === undefined) return next()
-        if (verdict.valid) {
-          if (request.callId !== undefined) {
-            record(request.agent.id, request.callId, {
-              tool: request.toolName,
-              risk: verdict.risk ?? 'unknown',
-              authorization: verdict.authorization ?? 'unknown',
-              decision: verdict.allow ? 'allow' : 'deny',
-              ...(verdict.rationale === undefined ? {} : { rationale: verdict.rationale }),
-              time: Date.now(),
-            })
-          }
-          if (verdict.allow) return 'allowed-once'
-          annotateDenial(request, verdict.rationale)
+      const signal = AbortSignal.any(signals)
+      const stopped = () => signal.aborted || lifecycle.signal.aborted
+      const attempt = async () => {
+        try {
+          return { ok: true as const, reading: await review(request, request.agent, signal) }
+        } catch (error) {
+          return { ok: false as const, error: error instanceof Error ? error : new Error(String(error)) }
         }
-        return next()
-      } catch {
+      }
+      try {
+        let result = await attempt()
+        // One transient failure or malformed verdict should not force the user to decide by hand.
+        if (!stopped() && (!result.ok || !result.reading.verdict.valid)) {
+          await new Promise((resolve) => setTimeout(resolve, 150))
+          if (!stopped()) result = await attempt()
+        }
+        if (!result.ok) {
+          const message = result.error.message
+          ctx.logger.warn(`approve-for-me: review failed: ${message}`)
+          try {
+            annotateFailure(request, message)
+          } catch (error) {
+            ctx.logger.warn(`approve-for-me: could not annotate the failed review: ${String(error)}`)
+          }
+          return next()
+        }
+        const { verdict, text } = result.reading
+        if (!verdict.valid) {
+          const snippet = concise(text)
+          const message = snippet === '' ? 'reviewer returned no usable verdict' : `reviewer returned an unusable verdict: ${snippet}`
+          ctx.logger.warn(`approve-for-me: ${message}`)
+          try {
+            annotateFailure(request, message)
+          } catch (error) {
+            ctx.logger.warn(`approve-for-me: could not annotate the invalid review: ${String(error)}`)
+          }
+          return next()
+        }
+        if (request.callId !== undefined) {
+          record(request.agent.id, request.callId, {
+            tool: request.toolName,
+            risk: verdict.risk ?? 'unknown',
+            authorization: verdict.authorization ?? 'unknown',
+            decision: verdict.allow ? 'allow' : 'deny',
+            ...(verdict.rationale === undefined ? {} : { rationale: verdict.rationale }),
+            time: Date.now(),
+          })
+        }
+        if (verdict.allow) return 'allowed-once'
+        try {
+          annotateDenial(request, verdict.rationale)
+        } catch (error) {
+          ctx.logger.warn(`approve-for-me: could not annotate the denied review: ${String(error)}`)
+        }
         return next()
       } finally {
         clearTimeout(timer)
